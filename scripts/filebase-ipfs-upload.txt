@@ -1,0 +1,269 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Upload files to Filebase IPFS RPC (Kubo-compatible) and append results to docs/exports/uploaded.json.
+
+Required:
+  - FILEBASE_IPFS_API_KEY environment variable
+    OR pass --api-key (not recommended; shows up in shell history)
+    OR pass --api-key-stdin (recommended; avoids shell history)
+
+Usage:
+  FILEBASE_IPFS_API_KEY=... bash scripts/filebase-ipfs-upload.sh path/to/file1 [file2 ...]
+  bash scripts/filebase-ipfs-upload.sh --api-key-stdin path/to/file1 <<<"$FILEBASE_IPFS_API_KEY"
+
+Options:
+  --api-key <key>         Bearer API key
+  --api-key-stdin         Read API key from stdin (first line)
+  --base-url <url>        Default: https://rpc.filebase.io
+  --gateway <url>         Gateway base URL used to build links (default: https://ipfs.filebase.io/ipfs/)
+  --cid-version <0|1>     CID version for /add (default: 0)
+  --wrap-with-directory   Pass wrap-with-directory=true to /add (default: false)
+  --uploaded-json <file>  JSON file to append results to (default: docs/exports/uploaded.json)
+  --no-write              Do not modify uploaded JSON; print result objects to stdout (JSON lines)
+  -h, --help              Show help
+
+Output record format (appended to uploaded JSON):
+  { "cid": "<CID>", "name": "<basename>", "url": "<gateway>/<CID>" }
+
+Notes:
+  - Filebase public gateway format: https://ipfs.filebase.io/ipfs/<CID>
+  - /api/v0/add returns JSON with "Hash" (CID) and "Name" (server-reported name).
+EOF
+}
+
+API_KEY="${FILEBASE_IPFS_API_KEY:-}"
+BASE_URL="https://rpc.filebase.io"
+GATEWAY_BASE_URL="https://ipfs.filebase.io/ipfs/"
+READ_KEY_FROM_STDIN="0"
+SCRIPT_DIR="$(
+  cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd
+)"
+REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." >/dev/null 2>&1 && pwd)"
+UPLOADED_JSON="${REPO_ROOT}/docs/exports/uploaded.json"
+CID_VERSION="0"
+WRAP_WITH_DIRECTORY="0"
+NO_WRITE="0"
+
+args=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --api-key)
+      API_KEY="${2:-}"
+      shift 2
+      ;;
+    --api-key-stdin)
+      READ_KEY_FROM_STDIN="1"
+      shift
+      ;;
+    --base-url)
+      BASE_URL="${2:-}"
+      shift 2
+      ;;
+    --gateway)
+      GATEWAY_BASE_URL="${2:-}"
+      shift 2
+      ;;
+    --cid-version)
+      CID_VERSION="${2:-}"
+      shift 2
+      ;;
+    --wrap-with-directory)
+      WRAP_WITH_DIRECTORY="1"
+      shift
+      ;;
+    --uploaded-json)
+      UPLOADED_JSON="${2:-}"
+      shift 2
+      ;;
+    --no-write)
+      NO_WRITE="1"
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --)
+      shift
+      while [[ $# -gt 0 ]]; do
+        args+=("$1")
+        shift
+      done
+      ;;
+    -*)
+      echo "error: unknown arg: $1" >&2
+      echo >&2
+      usage >&2
+      exit 2
+      ;;
+    *)
+      args+=("$1")
+      shift
+      ;;
+  esac
+done
+
+if [[ "${READ_KEY_FROM_STDIN}" == "1" ]]; then
+  if ! IFS= read -r API_KEY; then
+    echo "error: failed to read API key from stdin" >&2
+    exit 2
+  fi
+fi
+
+if [[ -z "${API_KEY}" ]]; then
+  echo "error: missing API key. Set FILEBASE_IPFS_API_KEY, pass --api-key, or use --api-key-stdin." >&2
+  exit 2
+fi
+
+if [[ -z "${GATEWAY_BASE_URL}" ]]; then
+  echo "error: --gateway must not be empty" >&2
+  exit 2
+fi
+if [[ "${GATEWAY_BASE_URL}" != */ ]]; then
+  GATEWAY_BASE_URL="${GATEWAY_BASE_URL}/"
+fi
+
+case "${CID_VERSION}" in
+  0|1) ;;
+  *)
+    echo "error: invalid --cid-version '${CID_VERSION}' (expected 0 or 1)" >&2
+    exit 2
+    ;;
+esac
+
+if [[ ${#args[@]} -eq 0 ]]; then
+  echo "error: no files provided" >&2
+  echo >&2
+  usage >&2
+  exit 2
+fi
+
+if ! command -v curl >/dev/null 2>&1; then
+  echo "error: curl is required" >&2
+  exit 2
+fi
+
+append_record() {
+  local cid="$1"
+  local name="$2"
+  local url="$3"
+  local out_path="$4"
+
+  if [[ "${NO_WRITE}" == "1" ]]; then
+    if command -v jq >/dev/null 2>&1; then
+      jq -cn --arg cid "${cid}" --arg name "${name}" --arg url "${url}" '{cid:$cid,name:$name,url:$url}'
+    elif command -v python3 >/dev/null 2>&1; then
+      python3 - "${cid}" "${name}" "${url}" <<'PY'
+import json, sys
+cid, name, url = sys.argv[1], sys.argv[2], sys.argv[3]
+print(json.dumps({"cid": cid, "name": name, "url": url}))
+PY
+    else
+      echo "error: jq or python3 is required for --no-write output" >&2
+      exit 2
+    fi
+    return 0
+  fi
+
+  mkdir -p "$(dirname -- "${out_path}")"
+
+  local tmp
+  tmp="$(mktemp)"
+
+  if command -v jq >/dev/null 2>&1; then
+    if [[ -f "${out_path}" && -s "${out_path}" ]]; then
+      jq -c --arg cid "${cid}" --arg name "${name}" --arg url "${url}" '
+        (if type == "array" then . else [] end) + [{cid:$cid,name:$name,url:$url}]
+      ' "${out_path}" >"${tmp}"
+    else
+      jq -c -n --arg cid "${cid}" --arg name "${name}" --arg url "${url}" '
+        [{cid:$cid,name:$name,url:$url}]
+      ' >"${tmp}"
+    fi
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 - "${out_path}" "${cid}" "${name}" "${url}" "${tmp}" <<'PY'
+import json, os, sys
+
+path, cid, name, url, tmp = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
+
+data = []
+if os.path.exists(path) and os.path.getsize(path) > 0:
+  with open(path, "r", encoding="utf-8") as f:
+    try:
+      data = json.load(f)
+    except Exception:
+      data = []
+
+if not isinstance(data, list):
+  data = []
+
+data.append({"cid": cid, "name": name, "url": url})
+
+with open(tmp, "w", encoding="utf-8") as f:
+  json.dump(data, f, separators=(",", ":"))
+PY
+  else
+    rm -f "${tmp}"
+    echo "error: jq or python3 is required to update ${out_path}" >&2
+    exit 2
+  fi
+
+  mv "${tmp}" "${out_path}"
+}
+
+ADD_URL="${BASE_URL%/}/api/v0/add"
+query="cid-version=${CID_VERSION}"
+if [[ "${WRAP_WITH_DIRECTORY}" == "1" ]]; then
+  query="${query}&wrap-with-directory=true"
+fi
+ADD_URL="${ADD_URL}?${query}"
+
+for f in "${args[@]}"; do
+  if [[ ! -f "${f}" ]]; then
+    echo "error: not a file: ${f}" >&2
+    exit 2
+  fi
+
+  # Upload one file per request to keep parsing simple and ensure one record per input file.
+  resp="$(
+    curl -fsS -X POST \
+      -H "Authorization: Bearer ${API_KEY}" \
+      -F "file=@${f}" \
+      "${ADD_URL}"
+  )"
+
+  cid=""
+  if command -v jq >/dev/null 2>&1; then
+    cid="$(printf '%s\n' "${resp}" | jq -r '.Hash // empty')"
+  elif command -v python3 >/dev/null 2>&1; then
+    cid="$(
+      printf '%s\n' "${resp}" | python3 - <<'PY'
+import json, sys
+raw = sys.stdin.read().strip()
+try:
+  obj = json.loads(raw)
+except Exception:
+  obj = {}
+print(obj.get("Hash", "") or "")
+PY
+    )"
+  else
+    echo "error: jq or python3 is required to parse /add response" >&2
+    exit 2
+  fi
+
+  if [[ -z "${cid}" ]]; then
+    echo "error: failed to parse CID from /api/v0/add response for '${f}'" >&2
+    echo "response: ${resp}" >&2
+    exit 1
+  fi
+
+  name="$(basename -- "${f}")"
+  url="${GATEWAY_BASE_URL}${cid}"
+
+  append_record "${cid}" "${name}" "${url}" "${UPLOADED_JSON}"
+done
+

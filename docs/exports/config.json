@@ -1,0 +1,13 @@
+{
+  "workDir": "./data",
+  "ocr": {
+    "onnxLibPath": "./lib/onnxruntime_arm64.dylib",
+    "detModel": "./paddle_weights/det.onnx",
+    "recModel": "./paddle_weights/rec.onnx",
+    "dictPath": "./paddle_weights/dict.txt"
+  },
+  "arkham": {
+    "apiKey": "YOUR_ARKHAM_API_KEY",
+    "baseURL": "https://api.arkm.com"
+  }
+}

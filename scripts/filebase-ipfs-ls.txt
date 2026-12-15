@@ -1,0 +1,283 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+List pinned objects on Filebase IPFS RPC (Kubo-compatible).
+
+Required:
+  - FILEBASE_IPFS_API_KEY environment variable
+    OR pass --api-key (not recommended; shows up in shell history)
+    OR pass --api-key-stdin (recommended; avoids shell history)
+
+Usage:
+  bash scripts/filebase-ipfs-ls.sh
+  FILEBASE_IPFS_API_KEY=... bash scripts/filebase-ipfs-ls.sh
+
+Options:
+  --api-key <key>   Bearer API key
+  --api-key-stdin   Read API key from stdin (first line)
+  --base-url <url>  Default: https://rpc.filebase.io
+  --type <t>        Pin type filter: all|direct|recursive|indirect (default: all)
+  --gateway <url>   Gateway base URL used to build links (default: https://ipfs.filebase.io/ipfs/)
+  --urls-only       Print only gateway URLs (one per line)
+  --json            Print JSON array of {cid,url}
+  --raw-json        Print raw /pin/ls JSON response
+  --out <file>      Write output to a file (same as stdout)
+  -h, --help        Show help
+
+Notes:
+  - Filebase's IPFS RPC API is limited; /pin/ls lists pinned CIDs, not original filenames.
+  - The API key is bucket-scoped on Filebase; /pin/ls does not take a bucket argument.
+  - Filebase public gateway format: https://ipfs.filebase.io/ipfs/<CID>
+  - If jq is installed, output is formatted as a table. Otherwise, a Python fallback is used.
+EOF
+}
+
+# Never hardcode API keys in the repo.
+# Provide FILEBASE_IPFS_API_KEY or use --api-key-stdin.
+API_KEY="${FILEBASE_IPFS_API_KEY:-}"
+BASE_URL="https://rpc.filebase.io"
+PIN_TYPE="all"
+GATEWAY_BASE_URL="https://ipfs.filebase.io/ipfs/"
+PRINT_JSON="0"
+PRINT_RAW_JSON="0"
+READ_KEY_FROM_STDIN="0"
+URLS_ONLY="0"
+OUT_FILE=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --api-key)
+      API_KEY="${2:-}"
+      shift 2
+      ;;
+    --api-key-stdin)
+      READ_KEY_FROM_STDIN="1"
+      shift
+      ;;
+    --base-url)
+      BASE_URL="${2:-}"
+      shift 2
+      ;;
+    --type)
+      PIN_TYPE="${2:-}"
+      shift 2
+      ;;
+    --gateway)
+      GATEWAY_BASE_URL="${2:-}"
+      shift 2
+      ;;
+    --urls-only)
+      URLS_ONLY="1"
+      shift
+      ;;
+    --json)
+      PRINT_JSON="1"
+      shift
+      ;;
+    --raw-json)
+      PRINT_RAW_JSON="1"
+      shift
+      ;;
+    --out)
+      OUT_FILE="${2:-}"
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "error: unknown arg: $1" >&2
+      echo >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [[ "${READ_KEY_FROM_STDIN}" == "1" ]]; then
+  if ! IFS= read -r API_KEY; then
+    echo "error: failed to read API key from stdin" >&2
+    exit 2
+  fi
+fi
+
+if [[ -z "${API_KEY}" ]]; then
+  echo "error: missing API key. Set FILEBASE_IPFS_API_KEY, pass --api-key, or use --api-key-stdin." >&2
+  exit 2
+fi
+
+if [[ -z "${GATEWAY_BASE_URL}" ]]; then
+  echo "error: --gateway must not be empty" >&2
+  exit 2
+fi
+
+if [[ "${GATEWAY_BASE_URL}" != */ ]]; then
+  GATEWAY_BASE_URL="${GATEWAY_BASE_URL}/"
+fi
+
+if [[ "${PRINT_JSON}" == "1" && "${PRINT_RAW_JSON}" == "1" ]]; then
+  echo "error: choose only one of --json or --raw-json" >&2
+  exit 2
+fi
+
+if [[ "${URLS_ONLY}" == "1" && "${PRINT_JSON}" == "1" ]]; then
+  echo "error: --urls-only and --json are mutually exclusive" >&2
+  exit 2
+fi
+
+if [[ "${URLS_ONLY}" == "1" && "${PRINT_RAW_JSON}" == "1" ]]; then
+  echo "error: --urls-only and --raw-json are mutually exclusive" >&2
+  exit 2
+fi
+
+if [[ -n "${OUT_FILE}" && "${OUT_FILE}" == "-" ]]; then
+  OUT_FILE=""
+fi
+
+case "${PIN_TYPE}" in
+  all|direct|recursive|indirect) ;;
+  *)
+    echo "error: invalid --type '${PIN_TYPE}' (expected all|direct|recursive|indirect)" >&2
+    exit 2
+    ;;
+esac
+
+PIN_LS_URL="${BASE_URL%/}/api/v0/pin/ls"
+if [[ "${PIN_TYPE}" != "all" ]]; then
+  PIN_LS_URL="${PIN_LS_URL}?type=${PIN_TYPE}"
+fi
+
+resp="$(
+  curl -fsS -X POST \
+    -H "Authorization: Bearer ${API_KEY}" \
+    "${PIN_LS_URL}"
+)"
+
+if [[ "${PRINT_RAW_JSON}" == "1" ]]; then
+  if [[ -n "${OUT_FILE}" ]]; then
+    printf '%s\n' "${resp}" >"${OUT_FILE}"
+  else
+    printf '%s\n' "${resp}"
+  fi
+  exit 0
+fi
+
+if command -v jq >/dev/null 2>&1; then
+  # Typical shape: {"Keys":{"<cid>":{"Type":"recursive"},"<cid2>":{"Type":"direct"}}}
+  if [[ "${URLS_ONLY}" == "1" ]]; then
+    out="$(
+      printf '%s\n' "${resp}" | jq -r --arg gw "${GATEWAY_BASE_URL}" '
+      if (.Keys | type) != "object" then
+        empty
+      else
+        (.Keys | keys[] | ($gw + .))
+      end
+    '
+    )"
+    if [[ -n "${OUT_FILE}" ]]; then
+      printf '%s\n' "${out}" >"${OUT_FILE}"
+    else
+      printf '%s\n' "${out}"
+    fi
+  else
+    if [[ "${PRINT_JSON}" == "1" ]]; then
+      out="$(
+        printf '%s\n' "${resp}" | jq -c --arg gw "${GATEWAY_BASE_URL}" '
+          if (.Keys | type) != "object" then
+            []
+          else
+            (.Keys | keys | map({ cid: ., url: ($gw + .) }))
+          end
+        '
+      )"
+      if [[ -n "${OUT_FILE}" ]]; then
+        printf '%s\n' "${out}" >"${OUT_FILE}"
+      else
+        printf '%s\n' "${out}"
+      fi
+    else
+      out="$(
+        printf '%s\n' "${resp}" | jq -r --arg gw "${GATEWAY_BASE_URL}" '
+          if (.Keys | type) != "object" then
+            "No pins found (unexpected response shape)"
+          else
+            (["CID","TYPE","URL"] | @tsv),
+            (.Keys | to_entries[] | [.key, (.value.Type // ""), ($gw + .key)] | @tsv)
+          end
+        ' | column -t -s $'\t'
+      )"
+      if [[ -n "${OUT_FILE}" ]]; then
+        printf '%s\n' "${out}" >"${OUT_FILE}"
+      else
+        printf '%s\n' "${out}"
+      fi
+    fi
+  fi
+  exit 0
+fi
+
+if command -v python3 >/dev/null 2>&1; then
+  out="$(
+    printf '%s\n' "${resp}" | python3 - "${GATEWAY_BASE_URL}" "${URLS_ONLY}" "${PRINT_JSON}" <<'PY'
+import json, sys
+
+raw = sys.stdin.read()
+gw = sys.argv[1] if len(sys.argv) > 1 else "https://ipfs.filebase.io/ipfs/"
+urls_only = (sys.argv[2] if len(sys.argv) > 2 else "0") == "1"
+print_json = (sys.argv[3] if len(sys.argv) > 3 else "0") == "1"
+try:
+  data = json.loads(raw)
+except Exception as e:
+  print("Failed to parse JSON:", e, file=sys.stderr)
+  sys.exit(1)
+
+keys = data.get("Keys") or {}
+if not isinstance(keys, dict) or len(keys) == 0:
+  if print_json:
+    print("[]")
+  elif not urls_only:
+    print("No pins found.")
+  sys.exit(0)
+
+if urls_only:
+  for cid in keys.keys():
+    print(gw + cid)
+  sys.exit(0)
+
+pins = [{"cid": cid, "url": gw + cid} for cid in keys.keys()]
+
+if print_json:
+  print(json.dumps(pins))
+  sys.exit(0)
+
+rows = [("CID", "TYPE", "URL")]
+for cid, meta in keys.items():
+  t = ""
+  if isinstance(meta, dict):
+    t = meta.get("Type", "") or ""
+  rows.append((cid, t, gw + cid))
+
+col0 = max(len(r[0]) for r in rows)
+col1 = max(len(r[1]) for r in rows)
+for cid, t, url in rows:
+  print(cid.ljust(col0), t.ljust(col1), url)
+PY
+  )"
+  if [[ -n "${OUT_FILE}" ]]; then
+    printf '%s\n' "${out}" >"${OUT_FILE}"
+  else
+    printf '%s\n' "${out}"
+  fi
+  exit 0
+fi
+
+echo "jq not found and python3 not found; printing raw JSON." >&2
+if [[ -n "${OUT_FILE}" ]]; then
+  printf '%s\n' "${resp}" >"${OUT_FILE}"
+else
+  printf '%s\n' "${resp}"
+fi
+
